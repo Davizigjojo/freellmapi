@@ -1,3 +1,4 @@
 #!/bin/sh
+set -e
 node /app/opencode-bridge/bridge.js &
-exec "$@"
+exec /usr/local/bin/docker-entrypoint.sh "$@"
