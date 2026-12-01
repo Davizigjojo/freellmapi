@@ -1,0 +1,8 @@
+# This repository is PRIVATE and deliberately tracks the credentials in this
+# directory (freellmapi.config.json, secrets/). See the root .gitignore for the
+# consequences of doing so.
+#
+# This file therefore only filters local scratch output.
+*.out
+*.err
+out/

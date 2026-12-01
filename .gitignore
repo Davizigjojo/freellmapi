@@ -1,0 +1,35 @@
+# Runtime credentials: keep these local or in the hosting secret store
+/freellmapi/.env
+/ops/freellmapi.config.json
+/ops/secrets/
+
+# Dependencies and generated output
+node_modules/
+**/node_modules/
+**/dist/
+
+# Nested upstream checkout metadata
+freellmapi/.git/
+
+# Local databases and backup files
+*.db
+*.db-wal
+*.db-shm
+*.backup
+
+# Local scratch output
+*.out
+*.err
+*.log
+
+# Local config backups
+ops/secrets/*.bak-*
+
+# Backup receiver secrets and local deploy state
+ops/backup-receiver/.env
+ops/backup-receiver/.env.*
+ops/backup-receiver/.dev.vars
+ops/backup-receiver/.dev.vars.*
+ops/backup-receiver/local.env
+ops/backup-receiver/.wrangler/
+ops/backup-receiver/dist/

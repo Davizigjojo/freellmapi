@@ -1,0 +1,39 @@
+{
+  "admin": {
+    "email": "you@example.com",
+    "password": "replace-with-a-long-random-password"
+  },
+  "keys": [
+    {
+      "platform": "openrouter",
+      "key": "sk-or-v1-REPLACE_WITH_YOUR_KEY",
+      "label": "main",
+      "enabled": true
+    },
+    {
+      "platform": "kilo",
+      "label": "keyless",
+      "enabled": true
+    },
+    {
+      "platform": "ovh",
+      "label": "keyless",
+      "enabled": true
+    },
+    {
+      "platform": "aihorde",
+      "label": "keyless",
+      "enabled": true
+    },
+    {
+      "platform": "cloudflare",
+      "key": "REPLACE_WITH_ACCOUNT_ID:REPLACE_WITH_WORKERS_AI_TOKEN",
+      "label": "image",
+      "enabled": false
+    }
+  ],
+  "routing": {
+    "strategy": "balanced",
+    "keySelectionStrategy": "auto"
+  }
+}
