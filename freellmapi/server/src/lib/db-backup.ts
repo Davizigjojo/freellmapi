@@ -12,7 +12,7 @@ const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 30 * 1000;
 const PLACEHOLDER_KEY = 'replace-with-64-char-hex';
 // Keep each base64-text commit comfortably below Hugging Face's request-size ceiling.
-const HF_PART_BYTES = 4 * 1024 * 1024;
+const HF_PART_BYTES = 1 * 1024 * 1024;
 const MAX_HF_BACKUP_BYTES = 1024 * 1024 * 1024;
 
 export interface DbBackupResult {
@@ -129,6 +129,31 @@ export function parseHuggingFaceTarget(target: string): { commitUrl: string; fil
  * more bytes and buys a file the route will actually accept. readTarget()
  * reverses it.
  */
+async function uploadHuggingFaceFiles(
+  commitUrl: string,
+  files: Array<{ path: string; content: string }>,
+  token: string,
+  deletes: string[] = [],
+): Promise<void> {
+  const summaryTarget = files[0]?.path ?? 'database backup';
+  const lines = [
+    { key: 'header', value: { summary: `chore: update ${summaryTarget}` } },
+    ...files.map(file => ({ key: 'file', value: { path: file.path, content: file.content, encoding: 'utf-8' } })),
+    ...deletes.map(filePath => ({ key: 'deletedFile', value: { path: filePath } })),
+  ];
+  const body = lines.map(line => JSON.stringify(line)).join('\n');
+  const res = await fetch(commitUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-ndjson', Authorization: `Bearer ${token}` },
+    body,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`backup upload failed: HF commit HTTP ${res.status}${detail ? ` — ${detail.slice(0, 1200)}` : ''} (request ${Buffer.byteLength(body)} bytes; files ${files.map(file => `${file.path}:${Buffer.byteLength(file.content)}B`).join(', ')})`);
+  }
+}
+
 async function uploadHuggingFaceTextFile(
   commitUrl: string,
   filePath: string,
@@ -136,21 +161,7 @@ async function uploadHuggingFaceTextFile(
   token: string,
   deletes: string[] = [],
 ): Promise<void> {
-  const lines = [
-    { key: 'header', value: { summary: `chore: update ${filePath}` } },
-    { key: 'file', value: { path: filePath, content, encoding: 'utf-8' } },
-    ...deletes.map(path => ({ key: 'deletedFile', value: { path } })),
-  ];
-  const res = await fetch(commitUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-ndjson', Authorization: `Bearer ${token}` },
-    body: lines.map(line => JSON.stringify(line)).join('\n'),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => '');
-    throw new Error(`backup upload failed: HF commit HTTP ${res.status}${detail ? ` — ${detail.slice(0, 200)}` : ''}`);
-  }
+  await uploadHuggingFaceFiles(commitUrl, [{ path: filePath, content }], token, deletes);
 }
 
 async function uploadToHuggingFace(
@@ -215,18 +226,33 @@ async function uploadHuggingFaceMultipart(
   }
   const backupId = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
   const parts: HuggingFaceBackupManifest['parts'] = [];
+  const filesToCommit: Array<{ path: string; content: string }> = [];
   for (let offset = 0, index = 0; offset < payload.length; offset += HF_PART_BYTES, index += 1) {
     const chunk = payload.subarray(offset, Math.min(offset + HF_PART_BYTES, payload.length));
     const partPath = `${filePath}.parts/${backupId}/part-${String(index).padStart(5, '0')}.b64`;
-    await uploadHuggingFaceTextFile(commitUrl, partPath, chunk.toString('base64'), token);
+    filesToCommit.push({ path: partPath, content: chunk.toString('base64') });
     parts.push({ path: partPath, bytes: chunk.length });
   }
   const manifest: HuggingFaceBackupManifest = {
     format: 'freeapi-db-backup-parts-v1', backupId, totalBytes: payload.length,
     sha256: crypto.createHash('sha256').update(payload).digest('hex'), parts,
   };
-  // Publish the manifest last. Until this commit succeeds, restores continue
-  // using the previous complete manifest (or the legacy single-file backup).
+  const legacyBytes = previousBytes ? null : await fetchHuggingFaceFile(target, filePath, token);
+  if (legacyBytes) {
+    // The legacy database blob may itself exceed the Hub's regular Git-blob
+    // threshold. Uploading shards in separate commits would make the Hub reject
+    // every shard while that old blob remains in the tree. Migrate atomically:
+    // all bounded shards, the manifest, and deletion of the legacy blob land in
+    // one commit. If it fails, the old backup is untouched and remains restorable.
+    filesToCommit.push({ path: manifestPath, content: JSON.stringify(manifest) });
+    await uploadHuggingFaceFiles(commitUrl, filesToCommit, token, [filePath]);
+    return;
+  }
+  // For an already-multipart repo, upload each bounded shard first and publish
+  // the manifest last. The previous generation remains restorable until then.
+  for (const file of filesToCommit) {
+    await uploadHuggingFaceTextFile(commitUrl, file.path, file.content, token);
+  }
   await uploadHuggingFaceTextFile(commitUrl, manifestPath, JSON.stringify(manifest), token, previousPartPaths);
 }
 

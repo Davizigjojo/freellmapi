@@ -299,6 +299,64 @@ describe('Hugging Face backup target', () => {
     await expect(restoreDbBackupIfNeeded(dbPath)).rejects.toThrow(/checksum verification failed/);
   });
 
+  it('migrates an existing legacy backup atomically with bounded shard files', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeapi-hf-legacy-migration-'));
+    const dbPath = path.join(dir, 'freeapi.db');
+    const payload = crypto.randomBytes(3 * 1024 * 1024);
+    const db = new Database(dbPath);
+    db.exec('CREATE TABLE blobs (payload BLOB NOT NULL)');
+    db.prepare('INSERT INTO blobs (payload) VALUES (?)').run(payload);
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+    process.env.FREEAPI_DB_BACKUP_TARGET = TARGET;
+    process.env.FREEAPI_DB_BACKUP_TOKEN = 'hf_token';
+
+    const legacyPath = 'backups/freeapi.db.enc';
+    const manifestPath = `${legacyPath}.manifest.json`;
+    const files = new Map<string, string>([[legacyPath, 'legacy-backup-remains-until-commit']]);
+    const commitBodies: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (init.method === 'POST') {
+        const body = String(init.body);
+        commitBodies.push(body);
+        const operations = body.split('\n').map(line => JSON.parse(line));
+        for (const operation of operations.slice(1)) {
+          if (operation.key === 'file') files.set(operation.value.path, operation.value.content);
+          if (operation.key === 'deletedFile') files.delete(operation.value.path);
+        }
+        return new Response('{}', { status: 200 });
+      }
+      const marker = '/resolve/main/';
+      const at = new URL(url).pathname.indexOf(marker);
+      const filePath = decodeURIComponent(new URL(url).pathname.slice(at + marker.length));
+      const content = files.get(filePath);
+      return content === undefined ? new Response('', { status: 404 }) : new Response(content, { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect((await backupDbNow(db, dbPath)).ok).toBe(true);
+    db.close();
+
+    // A single commit is essential: the old oversized Git blob must remain
+    // present until all replacement shards and the manifest can be published.
+    expect(commitBodies).toHaveLength(1);
+    const operations = commitBodies[0].split('\n').map(line => JSON.parse(line));
+    const uploaded = operations.filter(operation => operation.key === 'file');
+    expect(uploaded.length).toBeGreaterThan(2);
+    expect(uploaded.every(operation => Buffer.byteLength(operation.value.content) < 2 * 1024 * 1024)).toBe(true);
+    expect(uploaded.some(operation => operation.value.path === manifestPath)).toBe(true);
+    expect(operations.some(operation => operation.key === 'deletedFile' && operation.value.path === legacyPath)).toBe(true);
+    expect(files.has(legacyPath)).toBe(false);
+    const manifest = JSON.parse(files.get(manifestPath)!);
+    expect(manifest.format).toBe('freeapi-db-backup-parts-v1');
+
+    fs.rmSync(dbPath);
+    expect((await restoreDbBackupIfNeeded(dbPath)).restored).toBe(true);
+    const restored = new Database(dbPath);
+    const row = restored.prepare('SELECT payload FROM blobs').get() as { payload: Buffer };
+    expect(Buffer.compare(Buffer.from(row.payload), payload)).toBe(0);
+    restored.close();
+  });
+
   it('still restores a blob that was stored raw', async () => {
     // Anything a previous build managed to land is raw ciphertext. Sniffing the
     // magic header keeps that path recoverable instead of base64-decoding it
