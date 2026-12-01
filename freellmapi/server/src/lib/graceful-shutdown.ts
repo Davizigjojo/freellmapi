@@ -10,6 +10,7 @@ import type { Server } from 'node:http';
 export function installGracefulShutdown(options: {
   servers: () => Server[];
   closeDb: () => void;
+  beforeClose?: () => void | Promise<void>;
   graceMs?: number;
   proc?: Pick<NodeJS.Process, 'once' | 'exit'>;
   logger?: Pick<Console, 'log' | 'error'>;
@@ -31,20 +32,22 @@ export function installGracefulShutdown(options: {
 
     const servers = options.servers();
     let open = servers.length;
-    const finish = () => {
-      try {
-        options.closeDb();
-      } catch (err) {
-        logger.error(`[server] closing the database failed: ${err instanceof Error ? err.message : String(err)}`);
-      }
+    let finishing = false;
+    const finish = async () => {
+      if (finishing) return;
+      finishing = true;
+      try { await options.beforeClose?.(); }
+      catch (err) { logger.error(`[server] final persistence step failed: ${err instanceof Error ? err.message : String(err)}`); }
+      try { options.closeDb(); }
+      catch (err) { logger.error(`[server] closing the database failed: ${err instanceof Error ? err.message : String(err)}`); }
       clearTimeout(force);
       proc.exit(0);
     };
-    if (open === 0) return finish();
+    if (open === 0) { void finish(); return; }
     for (const server of servers) {
       server.close(() => {
         open -= 1;
-        if (open === 0) finish();
+        if (open === 0) void finish();
       });
       // Keep-alive sockets with no request in flight would otherwise hold
       // close() open for the full 75 s keepAliveTimeout.

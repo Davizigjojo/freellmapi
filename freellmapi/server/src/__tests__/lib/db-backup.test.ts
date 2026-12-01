@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { backupDbNow, parseHuggingFaceTarget, restoreDbBackupIfNeeded } from '../../lib/db-backup.js';
@@ -189,11 +190,13 @@ describe('Hugging Face backup target', () => {
     process.env.FREEAPI_DB_BACKUP_TOKEN = 'hf_token';
 
     let stored = '';
-    const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+    const fetchMock = vi.fn(async (url: string, init: RequestInit = {}) => {
       if (init.method === 'POST') {
-        stored = String(init.body);
+        const [, file] = String(init.body).split('\n').map(line => JSON.parse(line));
+        stored = file.value.content;
         return new Response('{}', { status: 200 });
       }
+      if (new URL(url).pathname.endsWith('.manifest.json')) return new Response('', { status: 404 });
       return new Response(stored, { status: 200 });
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -228,6 +231,74 @@ describe('Hugging Face backup target', () => {
     restored.close();
   });
 
+  it('splits large backups into bounded commits and restores only after checksum validation', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeapi-hf-parts-'));
+    const dbPath = path.join(dir, 'freeapi.db');
+    const payload = crypto.randomBytes(5 * 1024 * 1024);
+    const db = new Database(dbPath);
+    db.exec('CREATE TABLE blobs (payload BLOB NOT NULL)');
+    db.prepare('INSERT INTO blobs (payload) VALUES (?)').run(payload);
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+    process.env.FREEAPI_DB_BACKUP_TARGET = TARGET;
+    process.env.FREEAPI_DB_BACKUP_TOKEN = 'hf_token';
+
+    const files = new Map<string, string>();
+    const commitBodies: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (init.method === 'POST') {
+        const body = String(init.body);
+        commitBodies.push(body);
+        const lines = body.split('\n').map(line => JSON.parse(line));
+        for (const operation of lines.slice(1)) {
+          if (operation.key === 'file') files.set(operation.value.path, operation.value.content);
+          if (operation.key === 'deletedFile') files.delete(operation.value.path);
+        }
+        return new Response('{}', { status: 200 });
+      }
+      const marker = '/resolve/main/';
+      const at = new URL(url).pathname.indexOf(marker);
+      const filePath = decodeURIComponent(new URL(url).pathname.slice(at + marker.length));
+      const content = files.get(filePath);
+      return content === undefined ? new Response('', { status: 404 }) : new Response(content, { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect((await backupDbNow(db, dbPath)).ok).toBe(true);
+    db.close();
+    expect(commitBodies.length).toBeGreaterThan(2);
+    expect(Math.max(...commitBodies.map(body => Buffer.byteLength(body)))).toBeLessThan(8 * 1024 * 1024);
+    const manifestPath = 'backups/freeapi.db.enc.manifest.json';
+    expect(Array.from(files.keys()).pop()).toBe(manifestPath);
+    const manifest = JSON.parse(files.get(manifestPath)!);
+    expect(manifest.format).toBe('freeapi-db-backup-parts-v1');
+    expect(manifest.parts.length).toBeGreaterThan(1);
+    const firstGenerationPaths = manifest.parts.map((part: { path: string }) => part.path);
+
+    // A later successful backup publishes its own manifest and retires the old
+    // generation in that same commit, preventing unbounded dataset growth.
+    const secondDb = new Database(dbPath);
+    expect((await backupDbNow(secondDb, dbPath)).ok).toBe(true);
+    secondDb.close();
+    const currentManifest = JSON.parse(files.get(manifestPath)!);
+    expect(currentManifest.backupId).not.toBe(manifest.backupId);
+    expect(firstGenerationPaths.every((partPath: string) => !files.has(partPath))).toBe(true);
+    expect(commitBodies.some(body => body.includes('deletedFile'))).toBe(true);
+
+    fs.rmSync(dbPath);
+    expect((await restoreDbBackupIfNeeded(dbPath)).restored).toBe(true);
+    const restored = new Database(dbPath);
+    const row = restored.prepare('SELECT payload FROM blobs').get() as { payload: Buffer };
+    expect(Buffer.compare(Buffer.from(row.payload), payload)).toBe(0);
+    restored.close();
+
+    // A damaged part must never be accepted as a successful restore.
+    fs.rmSync(dbPath);
+    const firstPart = currentManifest.parts[0].path as string;
+    const originalPart = files.get(firstPart)!;
+    files.set(firstPart, `${originalPart[0] === 'A' ? 'B' : 'A'}${originalPart.slice(1)}`);
+    await expect(restoreDbBackupIfNeeded(dbPath)).rejects.toThrow(/checksum verification failed/);
+  });
+
   it('still restores a blob that was stored raw', async () => {
     // Anything a previous build managed to land is raw ciphertext. Sniffing the
     // magic header keeps that path recoverable instead of base64-decoding it
@@ -245,7 +316,9 @@ describe('Hugging Face backup target', () => {
 
     delete process.env.FREEAPI_DB_BACKUP_PATH;
     process.env.FREEAPI_DB_BACKUP_TARGET = TARGET;
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(raw, { status: 200 })));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new URL(url).pathname.endsWith('.manifest.json')
+      ? new Response('', { status: 404 })
+      : new Response(raw, { status: 200 })));
 
     fs.rmSync(dbPath);
     expect((await restoreDbBackupIfNeeded(dbPath)).restored).toBe(true);
