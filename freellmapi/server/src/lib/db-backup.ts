@@ -150,7 +150,7 @@ async function uploadHuggingFaceFiles(
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
-    throw new Error(`backup upload failed: HF commit HTTP ${res.status} (request ${Buffer.byteLength(body)} bytes; files ${files.map(file => `${file.path}:${Buffer.byteLength(file.content)}B`).join(', ')})${detail ? ` — ${detail.slice(0, 1200)}` : ''}`);
+    throw new Error(`backup upload failed: HF commit HTTP ${res.status}${detail ? ` — ${detail.slice(0, 1200)}` : ''} (request ${Buffer.byteLength(body)} bytes; files ${files.map(file => `${file.path}:${Buffer.byteLength(file.content)}B`).join(', ')})`);
   }
 }
 
