@@ -11,6 +11,9 @@ const MAGIC = Buffer.from('FAPIBK1\0');
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 30 * 1000;
 const PLACEHOLDER_KEY = 'replace-with-64-char-hex';
+// Keep each base64-text commit comfortably below Hugging Face's request-size ceiling.
+const HF_PART_BYTES = 4 * 1024 * 1024;
+const MAX_HF_BACKUP_BYTES = 1024 * 1024 * 1024;
 
 export interface DbBackupResult {
   ok: boolean;
@@ -126,22 +129,21 @@ export function parseHuggingFaceTarget(target: string): { commitUrl: string; fil
  * more bytes and buys a file the route will actually accept. readTarget()
  * reverses it.
  */
-async function uploadToHuggingFace(
+async function uploadHuggingFaceTextFile(
   commitUrl: string,
   filePath: string,
-  payload: Buffer,
+  content: string,
   token: string,
+  deletes: string[] = [],
 ): Promise<void> {
   const lines = [
     { key: 'header', value: { summary: `chore: update ${filePath}` } },
-    { key: 'file', value: { path: filePath, content: payload.toString('base64'), encoding: 'utf-8' } },
+    { key: 'file', value: { path: filePath, content, encoding: 'utf-8' } },
+    ...deletes.map(path => ({ key: 'deletedFile', value: { path } })),
   ];
   const res = await fetch(commitUrl, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-ndjson',
-      Authorization: `Bearer ${token}`,
-    },
+    headers: { 'Content-Type': 'application/x-ndjson', Authorization: `Bearer ${token}` },
     body: lines.map(line => JSON.stringify(line)).join('\n'),
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
@@ -149,6 +151,124 @@ async function uploadToHuggingFace(
     const detail = await res.text().catch(() => '');
     throw new Error(`backup upload failed: HF commit HTTP ${res.status}${detail ? ` — ${detail.slice(0, 200)}` : ''}`);
   }
+}
+
+async function uploadToHuggingFace(
+  commitUrl: string, filePath: string, payload: Buffer, token: string,
+): Promise<void> {
+  // Legacy single-file format is retained for small backups and old restorers.
+  await uploadHuggingFaceTextFile(commitUrl, filePath, payload.toString('base64'), token);
+}
+
+interface HuggingFaceBackupManifest {
+  format: 'freeapi-db-backup-parts-v1';
+  backupId: string;
+  totalBytes: number;
+  sha256: string;
+  parts: Array<{ path: string; bytes: number }>;
+}
+
+function huggingFaceResolveUrl(target: string, filePath: string): string {
+  const url = new URL(target);
+  const segments = url.pathname.split('/').filter(Boolean);
+  const resolveIndex = segments.indexOf('resolve');
+  if (resolveIndex < 0 || !segments[resolveIndex + 1]) throw new Error('invalid Hugging Face resolve URL');
+  const prefix = segments.slice(0, resolveIndex + 2);
+  url.pathname = `/${prefix.join('/')}/${filePath.split('/').map(encodeURIComponent).join('/')}`;
+  url.search = '';
+  url.hash = '';
+  return url.toString();
+}
+
+async function fetchHuggingFaceFile(target: string, filePath: string, token?: string): Promise<Buffer | null> {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(huggingFaceResolveUrl(target, filePath), {
+    method: 'GET', headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (res.status === 404 || res.status === 204) return null;
+  if (!res.ok) throw new Error(`backup restore failed: HF HTTP ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function uploadHuggingFaceMultipart(
+  target: string, commitUrl: string, filePath: string, payload: Buffer, token: string,
+): Promise<void> {
+  if (payload.length <= HF_PART_BYTES) {
+    await uploadToHuggingFace(commitUrl, filePath, payload, token);
+    return;
+  }
+  const manifestPath = `${filePath}.manifest.json`;
+  const previousBytes = await fetchHuggingFaceFile(target, manifestPath, token);
+  let previousPartPaths: string[] = [];
+  if (previousBytes) {
+    try {
+      const previous = JSON.parse(previousBytes.toString('utf8')) as HuggingFaceBackupManifest;
+      const prefix = `${filePath}.parts/${previous.backupId}/`;
+      if (previous.format === 'freeapi-db-backup-parts-v1' && typeof previous.backupId === 'string' &&
+          /^[0-9]+-[a-f0-9]{16}$/.test(previous.backupId) && Array.isArray(previous.parts)) {
+        previousPartPaths = previous.parts
+          .map(part => part?.path)
+          .filter((partPath): partPath is string => typeof partPath === 'string' && partPath.startsWith(prefix) && !partPath.includes('..'));
+      }
+    } catch { /* An unreadable old manifest is not a reason to risk deleting anything. */ }
+  }
+  const backupId = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+  const parts: HuggingFaceBackupManifest['parts'] = [];
+  for (let offset = 0, index = 0; offset < payload.length; offset += HF_PART_BYTES, index += 1) {
+    const chunk = payload.subarray(offset, Math.min(offset + HF_PART_BYTES, payload.length));
+    const partPath = `${filePath}.parts/${backupId}/part-${String(index).padStart(5, '0')}.b64`;
+    await uploadHuggingFaceTextFile(commitUrl, partPath, chunk.toString('base64'), token);
+    parts.push({ path: partPath, bytes: chunk.length });
+  }
+  const manifest: HuggingFaceBackupManifest = {
+    format: 'freeapi-db-backup-parts-v1', backupId, totalBytes: payload.length,
+    sha256: crypto.createHash('sha256').update(payload).digest('hex'), parts,
+  };
+  // Publish the manifest last. Until this commit succeeds, restores continue
+  // using the previous complete manifest (or the legacy single-file backup).
+  await uploadHuggingFaceTextFile(commitUrl, manifestPath, JSON.stringify(manifest), token, previousPartPaths);
+}
+
+async function readHuggingFaceTarget(target: string): Promise<Buffer | null> {
+  const parsed = parseHuggingFaceTarget(target);
+  if (!parsed) return null;
+  const token = process.env.FREEAPI_DB_BACKUP_TOKEN?.trim();
+  const manifestBytes = await fetchHuggingFaceFile(target, `${parsed.filePath}.manifest.json`, token);
+  if (manifestBytes) {
+    let manifest: HuggingFaceBackupManifest;
+    try { manifest = JSON.parse(manifestBytes.toString('utf8')) as HuggingFaceBackupManifest; }
+    catch { throw new Error('Hugging Face backup manifest is invalid JSON'); }
+    if (manifest.format !== 'freeapi-db-backup-parts-v1' || typeof manifest.backupId !== 'string' ||
+        !/^[0-9]+-[a-f0-9]{16}$/.test(manifest.backupId) || !Array.isArray(manifest.parts) ||
+        manifest.parts.length < 1 || manifest.parts.length > 1024 ||
+        !Number.isSafeInteger(manifest.totalBytes) || manifest.totalBytes < 1 || manifest.totalBytes > MAX_HF_BACKUP_BYTES ||
+        typeof manifest.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(manifest.sha256)) {
+      throw new Error('Hugging Face backup manifest has invalid metadata');
+    }
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for (const part of manifest.parts) {
+      const prefix = `${parsed.filePath}.parts/${manifest.backupId}/`;
+      if (typeof part.path !== 'string' || !part.path.startsWith(prefix) || part.path.includes('..') ||
+          !Number.isSafeInteger(part.bytes) || part.bytes < 1 || part.bytes > HF_PART_BYTES) {
+        throw new Error('Hugging Face backup manifest contains an invalid part');
+      }
+      const encoded = await fetchHuggingFaceFile(target, part.path, token);
+      if (!encoded) throw new Error(`Hugging Face backup is incomplete: missing ${part.path}`);
+      const chunk = Buffer.from(encoded.toString('utf8'), 'base64');
+      if (chunk.length !== part.bytes) throw new Error(`Hugging Face backup part has an invalid size: ${part.path}`);
+      chunks.push(chunk); totalBytes += chunk.length;
+    }
+    if (totalBytes !== manifest.totalBytes) throw new Error('Hugging Face backup total size does not match its manifest');
+    const payload = Buffer.concat(chunks);
+    const digest = crypto.createHash('sha256').update(payload).digest('hex');
+    if (digest !== manifest.sha256) throw new Error('Hugging Face backup checksum verification failed');
+    return payload;
+  }
+  // Backward compatibility: old versions wrote one base64-text blob at target.
+  const legacy = await fetchHuggingFaceFile(target, parsed.filePath, token);
+  return legacy ? decodeHuggingFacePayload(legacy) : null;
 }
 
 /** Undo the base64 wrapper uploadToHuggingFace applies. Sniffed rather than
@@ -162,14 +282,14 @@ function decodeHuggingFacePayload(raw: Buffer): Buffer {
 
 async function readTarget(target: string): Promise<Buffer | null> {
   if (isHttpTarget(target)) {
+    if (parseHuggingFaceTarget(target)) return readHuggingFaceTarget(target);
     const headers: Record<string, string> = {};
     const token = process.env.FREEAPI_DB_BACKUP_TOKEN?.trim();
     if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(target, { method: 'GET', headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     if (res.status === 404 || res.status === 204) return null;
     if (!res.ok) throw new Error(`backup restore failed: HTTP ${res.status}`);
-    const raw = Buffer.from(await res.arrayBuffer());
-    return parseHuggingFaceTarget(target) ? decodeHuggingFacePayload(raw) : raw;
+    return Buffer.from(await res.arrayBuffer());
   }
 
   if (!fs.existsSync(target)) return null;
@@ -184,7 +304,7 @@ async function writeTarget(target: string, payload: Buffer): Promise<void> {
       // Anonymous writes do not exist on HF; without a token every upload would
       // 401 on a schedule and only ever be noticed as an empty restore.
       if (!token) throw new Error('FREEAPI_DB_BACKUP_TOKEN is required to upload a backup to Hugging Face');
-      await uploadToHuggingFace(huggingFace.commitUrl, huggingFace.filePath, payload, token);
+      await uploadHuggingFaceMultipart(target, huggingFace.commitUrl, huggingFace.filePath, payload, token);
       return;
     }
 
@@ -241,7 +361,17 @@ export async function restoreDbBackupIfNeeded(dbPath = getDefaultDbPath()): Prom
   return { ok: true, target, bytes: restored.length, restored: true };
 }
 
-export async function backupDbNow(db: Db, dbPath = getDefaultDbPath()): Promise<DbBackupResult> {
+let activeBackup: Promise<DbBackupResult> | null = null;
+
+export function backupDbNow(db: Db, dbPath = getDefaultDbPath()): Promise<DbBackupResult> {
+  if (activeBackup) return activeBackup;
+  const task = performDbBackup(db, dbPath);
+  const tracked = task.finally(() => { if (activeBackup === tracked) activeBackup = null; });
+  activeBackup = tracked;
+  return tracked;
+}
+
+async function performDbBackup(db: Db, dbPath: string): Promise<DbBackupResult> {
   const target = backupTarget();
   if (!target) return { ok: true, skipped: 'not configured' };
   if (dbPath === ':memory:') return { ok: true, target, skipped: 'memory database' };
@@ -262,11 +392,10 @@ export async function backupDbNow(db: Db, dbPath = getDefaultDbPath()): Promise<
 
 export function startDbBackupPump(db: Db, scheduler: Scheduler, dbPath = getDefaultDbPath()): (() => void) | null {
   if (!backupTarget()) return null;
-  const run = () => {
-    void backupDbNow(db, dbPath).catch(err => {
-      console.warn(`[db-backup] ${err instanceof Error ? err.message : err}`);
-    });
+  const run = async () => {
+    try { await backupDbNow(db, dbPath); }
+    catch (err) { console.warn(`[db-backup] ${err instanceof Error ? err.message : err}`); }
   };
-  run();
+  void run();
   return scheduler.every(backupIntervalMs(), run);
 }

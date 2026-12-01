@@ -25,6 +25,22 @@ describe('installGracefulShutdown', () => {
     expect(server.listening).toBe(false);
   });
 
+  it('waits for the final persistence step before closing the database', async () => {
+    const calls: string[] = [];
+    const { proc, emitter, exit } = fakeProcess();
+    installGracefulShutdown({
+      servers: () => [],
+      beforeClose: async () => { await Promise.resolve(); calls.push('backup'); },
+      closeDb: () => { calls.push('close-db'); },
+      proc,
+      logger: { log: vi.fn(), error: vi.fn() },
+    });
+
+    emitter.emit('SIGTERM');
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+    expect(calls).toEqual(['backup', 'close-db']);
+  });
+
   it('exits non-zero when a request outlives the grace period', async () => {
     vi.useFakeTimers();
     const stuck = { close: vi.fn(), closeIdleConnections: vi.fn() } as unknown as http.Server;
@@ -43,7 +59,7 @@ describe('installGracefulShutdown', () => {
     installGracefulShutdown({ servers: () => [], closeDb, proc, logger: { log: vi.fn(), error: vi.fn() } });
     emitter.emit('SIGTERM');
     emitter.emit('SIGINT');
-    expect(closeDb).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(closeDb).toHaveBeenCalledTimes(1));
     expect(exit).toHaveBeenCalledTimes(1);
   });
 });
